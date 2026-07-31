@@ -280,6 +280,96 @@ describe("result watcher", () => {
 		}
 	});
 
+	it("releases an inaccessible watched directory and restarts the watcher", () => {
+		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-watcher-"));
+		try {
+			const pi = {
+				events: {
+					on: () => () => {},
+					emit() {},
+				},
+			};
+			const state = createState();
+			let accessError: NodeJS.ErrnoException | undefined;
+			let healthCheck: (() => void) | undefined;
+			let restart: (() => void) | undefined;
+			let closeCount = 0;
+			let watchCount = 0;
+			const healthTimer = { unref() {} } as NodeJS.Timeout;
+			const restartTimer = { unref() {} } as NodeJS.Timeout;
+			const watcher = createResultWatcher(pi, state, resultsDir, 60_000, {
+				fs: {
+					...fs,
+					accessSync(target) {
+						assert.equal(target, resultsDir);
+						if (accessError) throw accessError;
+					},
+					watch() {
+						watchCount += 1;
+						const fakeWatcher = {
+							on() {
+								return fakeWatcher;
+							},
+							close() {
+								closeCount += 1;
+							},
+							unref() {},
+						} as fs.FSWatcher;
+						return fakeWatcher;
+					},
+				},
+				timers: {
+					setTimeout(handler) {
+						restart = handler as () => void;
+						return restartTimer;
+					},
+					clearTimeout(timer) {
+						if (timer === restartTimer) restart = undefined;
+					},
+					setInterval(handler) {
+						healthCheck = handler as () => void;
+						return healthTimer;
+					},
+					clearInterval(timer) {
+						if (timer === healthTimer) healthCheck = undefined;
+					},
+				},
+			});
+			const originalError = console.error;
+			console.error = () => {};
+			try {
+				watcher.startResultWatcher();
+				assert.equal(watchCount, 1);
+				assert.ok(healthCheck);
+
+				accessError = new Error("directory is pending deletion") as NodeJS.ErrnoException;
+				accessError.code = "EPERM";
+				healthCheck();
+
+				assert.equal(closeCount, 1);
+				assert.equal(state.watcher, null);
+				assert.equal(healthCheck, undefined);
+				assert.equal(state.watcherRestartTimer, restartTimer);
+				assert.ok(restart);
+
+				accessError = undefined;
+				restart();
+
+				assert.equal(watchCount, 2);
+				assert.notEqual(state.watcher, null);
+				assert.ok(healthCheck);
+			} finally {
+				console.error = originalError;
+				watcher.stopResultWatcher();
+			}
+
+			assert.equal(closeCount, 2);
+			assert.equal(healthCheck, undefined);
+		} finally {
+			fs.rmSync(resultsDir, { recursive: true, force: true });
+		}
+	});
+
 	it("falls back to polling when fs.watch throws EMFILE and preserves grouped intercom delivery", async () => {
 		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-watcher-"));
 		try {

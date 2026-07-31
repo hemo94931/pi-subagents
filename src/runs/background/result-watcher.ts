@@ -22,10 +22,11 @@ import { resolveWatchPath } from "../../shared/utils.ts";
 import type { CompletionNotifier, CompletionNotification } from "./notify.ts";
 
 const WATCHER_RESTART_DELAY_MS = 3000;
+const WATCHER_HEALTH_INTERVAL_MS = 3000;
 const POLL_INTERVAL_MS = 3000;
 const RETRY_DELAY_MS = 100;
 
-type ResultWatcherFs = Pick<typeof fs, "existsSync" | "readFileSync" | "unlinkSync" | "readdirSync" | "mkdirSync" | "realpathSync" | "watch">;
+type ResultWatcherFs = Pick<typeof fs, "accessSync" | "existsSync" | "readFileSync" | "unlinkSync" | "readdirSync" | "mkdirSync" | "realpathSync" | "watch">;
 
 type ResultWatcherTimers = {
 	setTimeout: typeof setTimeout;
@@ -91,6 +92,11 @@ function shouldPoll(error: unknown): boolean {
 	return code === "EMFILE" || code === "ENOSPC";
 }
 
+function shouldReleaseWatcher(error: unknown): boolean {
+	const code = errorCode(error);
+	return code === "ENOENT" || code === "EACCES" || code === "EPERM";
+}
+
 /**
  * Watches persisted async results for the session currently owned by this
  * runtime. `stopResultWatcher()` revokes ownership before closing resources,
@@ -118,6 +124,7 @@ export function createResultWatcher(
 	// The sole in-memory ownership lease. It is acquired for one active session
 	// and revoked before the watcher, queues, or callbacks are torn down.
 	let activeSessionId: string | null = null;
+	let watcherHealthTimer: ReturnType<typeof setInterval> | null = null;
 
 	const ownsSession = (sessionId: string, epoch: number) => {
 		if (!deliveryActive || epoch !== deliveryEpoch) return false;
@@ -305,9 +312,39 @@ export function createResultWatcher(
 		}
 	};
 
-	const startPolling = (reason: unknown) => {
+	const stopWatcherHealthCheck = () => {
+		if (!watcherHealthTimer) return;
+		timers.clearInterval(watcherHealthTimer);
+		watcherHealthTimer = null;
+	};
+
+	const closeNativeWatcher = () => {
+		stopWatcherHealthCheck();
 		state.watcher?.close();
 		state.watcher = null;
+	};
+
+	const startWatcherHealthCheck = () => {
+		stopWatcherHealthCheck();
+		watcherHealthTimer = timers.setInterval(() => {
+			if (!state.watcher) return stopWatcherHealthCheck();
+			try {
+				fsApi.accessSync(resultsDir, fs.constants.R_OK | fs.constants.W_OK);
+			} catch (error) {
+				if (!shouldReleaseWatcher(error)) {
+					console.error(`Failed to check subagent result directory '${resultsDir}':`, error);
+					return;
+				}
+				console.error(`Subagent result watcher released inaccessible directory '${resultsDir}' (${errorCode(error)}); scheduling restart.`);
+				closeNativeWatcher();
+				scheduleRestart();
+			}
+		}, WATCHER_HEALTH_INTERVAL_MS);
+		watcherHealthTimer.unref?.();
+	};
+
+	const startPolling = (reason: unknown) => {
+		closeNativeWatcher();
 		if (state.watcherRestartTimer) return;
 		console.error(`Subagent result watcher for '${resultsDir}' fell back to polling because native fs.watch is unavailable (${errorCode(reason) ?? "unknown error"}).`);
 		primeExistingResults();
@@ -351,15 +388,15 @@ export function createResultWatcher(
 			state.watcher.on("error", (error) => {
 				if (shouldPoll(error)) return startPolling(error);
 				console.error(`Subagent result watcher failed for '${resultsDir}':`, error);
-				state.watcher?.close();
-				state.watcher = null;
+				closeNativeWatcher();
 				scheduleRestart();
 			});
 			state.watcher.unref?.();
+			startWatcherHealthCheck();
 		} catch (error) {
 			if (shouldPoll(error)) return startPolling(error);
 			console.error(`Failed to start subagent result watcher for '${resultsDir}':`, error);
-			state.watcher = null;
+			closeNativeWatcher();
 			scheduleRestart();
 		}
 	};
@@ -368,8 +405,7 @@ export function createResultWatcher(
 		deliveryActive = false;
 		activeSessionId = null;
 		deliveryEpoch += 1;
-		state.watcher?.close();
-		state.watcher = null;
+		closeNativeWatcher();
 		if (state.watcherRestartTimer) {
 			timers.clearTimeout(state.watcherRestartTimer);
 			timers.clearInterval(state.watcherRestartTimer);
